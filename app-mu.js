@@ -5,7 +5,7 @@
 
 const FLOW_SECONDS = 4.2; // コメントが画面下から上へ抜けるまでの秒数
 
-const WORKS = [
+const SAMPLE_WORKS = [
 {
 id: "kanban",
 title: "ワイのご主人様の動画勝手にあげてみた",
@@ -131,6 +131,14 @@ let current = null; // 視聴中の作品
 let playing = false;
 let playhead = 0; // 秒
 let lastTick = null;
+let WORKS = [...SAMPLE_WORKS]; // Firebase接続時は実作品が先頭に合流する
+let fbApi = null; // Firebase API（未設定なら null＝サンプル表示）
+let remoteComments = {}; // workId -> Firestoreのコメント配列
+let ghComments = {}; // workId -> comments-mu.json のコメント配列（GitHub投稿API）
+let ghWorks = []; // works-mu.json の作品（GitHub投稿API）
+let ytPlayer = null; // YouTube IFrame Player
+let ytReady = false;
+let unsubComments = null;
 let votedIds = new Set();
 let myComments = {}; // workId -> [{t, author, text, mine}]
 
@@ -154,9 +162,13 @@ return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
 }
 function fmtNum(n) { return n.toLocaleString("ja-JP");}
 function allComments(work) {
-const mine = myComments[work.id] || [];
-return [...work.comments,...mine].sort((a, b) => a.t - b.t);
+const mine = work.remote ? [] : (myComments[work.id] || []);
+const remote = remoteComments[work.id] || [];
+const gh = ghComments[work.id] || [];
+return [...(work.comments || []), ...gh, ...remote, ...mine].sort((a, b) => a.t - b.t);
 }
+function isVideoWork() { return !!(current && current.videoUrl && !current.youtubeId); }
+function isYouTubeWork() { return !!(current && current.youtubeId); }
 function laneFor(text, t) {
 // 文字列と時刻から決定的に横位置を決める（巻き戻しても同じ場所に流れる）
 let h = Math.floor(t * 10);
@@ -204,6 +216,56 @@ grid.appendChild(card);
 }
 }
 
+/* ---------- YouTube埋め込み（投稿API経由の作品用） ---------- */
+let ytApiPromise = null;
+function loadYouTubeApi() {
+if (ytApiPromise) return ytApiPromise;
+ytApiPromise = new Promise((resolve, reject) => {
+if (window.YT && window.YT.Player) { resolve(); return; }
+const prev = window.onYouTubeIframeAPIReady;
+window.onYouTubeIframeAPIReady = () => { if (prev) prev(); resolve(); };
+const s = document.createElement("script");
+s.src = "https://www.youtube.com/iframe_api";
+s.onerror = reject;
+document.head.appendChild(s);
+setTimeout(() => reject(new Error("YouTube API timeout")), 10000);
+});
+return ytApiPromise;
+}
+function loadYouTube(videoId) {
+loadYouTubeApi().then(() => {
+if (!current || current.youtubeId !== videoId) return;
+if (ytPlayer && ytReady) {
+ytPlayer.loadVideoById(videoId);
+return;
+}
+ytPlayer = new window.YT.Player("ytFrame", {
+videoId,
+host: "https://www.youtube-nocookie.com",
+playerVars: { rel: 0, playsinline: 1 },
+events: {
+onReady: (e) => {
+ytReady = true;
+const d = e.target.getDuration();
+if (d) current.duration = d;
+e.target.playVideo();
+},
+onStateChange: (e) => {
+if (e.data === window.YT.PlayerState.ENDED && $("loopCheck").checked) {
+e.target.seekTo(0, true);
+e.target.playVideo();
+}
+},
+},
+});
+}).catch(() => {
+// APIが読めない場合は通常の埋め込みにフォールバック（時刻追従は手動タイマー）
+const frame = $("ytFrame");
+frame.src = "https://www.youtube-nocookie.com/embed/" + videoId + "?rel=0&playsinline=1";
+$("playerBadge").textContent = "YouTube埋め込み（コメント時刻は近似）";
+});
+}
+
 /* ---------- 視聴ページ ---------- */
 function openWatch(id) {
 current = WORKS.find((w) => w.id === id);
@@ -219,7 +281,40 @@ $("watchAuthor").querySelector(".author").textContent = current.author;
 $("watchAuthor").querySelector(".note").textContent = current.authorNote;
 $("watchViews").textContent = "再生 " + fmtNum(current.views);
 $("watchDesc").textContent = current.desc;
-$("playerBadge").textContent = "代替アニメーション表示（実動画は今後）";
+const video = $("realVideo");
+if (isYouTubeWork()) {
+video.pause(); video.removeAttribute("src"); video.hidden = true;
+$("stage").hidden = true;
+$("ytFrame").hidden = false;
+$("playerBadge").textContent = "";
+loadYouTube(current.youtubeId);
+} else if (isVideoWork()) {
+$("ytFrame").hidden = true;
+if (ytPlayer && ytReady) ytPlayer.stopVideo();
+video.src = current.videoUrl;
+video.hidden = false;
+$("stage").hidden = true;
+video.loop = $("loopCheck").checked;
+video.play().catch(() => { playing = false; updatePlayBtn(); });
+$("playerBadge").textContent = "";
+} else {
+$("ytFrame").hidden = true;
+if (ytPlayer && ytReady) ytPlayer.stopVideo();
+video.pause(); video.removeAttribute("src"); video.hidden = true;
+$("stage").hidden = false;
+$("playerBadge").textContent = "代替アニメーション表示（サンプル作品）";
+}
+if (unsubComments) { unsubComments(); unsubComments = null; }
+if (fbApi && current.remote) {
+fbApi.countView(current.id);
+fbApi.hasVoted(current.id).then((v) => {
+if (v && current) { votedIds.add(current.id); updateVoteUI(); }
+}).catch(() => {});
+unsubComments = fbApi.subscribeComments(current.id, (comments) => {
+remoteComments[current.id] = comments;
+renderCommentList(); updateVoteUI();
+}, () => {});
+}
 $("whisperPreview").textContent = "";
 $("whisperInput").value = "";
 updateVoteUI();
@@ -231,6 +326,10 @@ requestAnimationFrame(tick);
 
 function closeWatch() {
 playing = false;
+const video = $("realVideo");
+video.pause();
+if (ytPlayer && ytReady) ytPlayer.stopVideo();
+if (unsubComments) { unsubComments(); unsubComments = null; }
 current = null;
 $("watchView").hidden = true;
 $("topView").hidden = false;
@@ -255,7 +354,12 @@ const timeBtn = document.createElement("button");
 timeBtn.type = "button";
 timeBtn.className = "comment-time";
 timeBtn.textContent = fmtTime(c.t);
-timeBtn.addEventListener("click", () => { playhead = c.t; playing = true; updatePlayBtn();});
+timeBtn.addEventListener("click", () => {
+playhead = c.t; playing = true;
+if (isYouTubeWork() && ytPlayer && ytReady) { ytPlayer.seekTo(c.t, true); ytPlayer.playVideo(); }
+else if (isVideoWork()) { const v = $("realVideo"); v.currentTime = c.t; v.play().catch(() => {}); }
+updatePlayBtn();
+});
 const body = document.createElement("span");
 const author = document.createElement("span");
 author.className = "comment-author";
@@ -279,14 +383,26 @@ if (!current) return;
 if (lastTick === null) lastTick = now;
 const dt = Math.min(0.1, (now - lastTick) / 1000);
 lastTick = now;
-if (playing) {
+if (isYouTubeWork() && ytPlayer && ytReady) {
+const d = ytPlayer.getDuration();
+if (d) current.duration = d;
+playhead = ytPlayer.getCurrentTime() || 0;
+playing = ytPlayer.getPlayerState() === 1; // 1 = playing
+updatePlayBtn();
+} else if (isVideoWork()) {
+const video = $("realVideo");
+if (video.duration && isFinite(video.duration)) current.duration = video.duration;
+playhead = video.currentTime || 0;
+playing = !video.paused && !video.ended;
+updatePlayBtn();
+} else if (playing) {
 playhead += dt;
 if (playhead >= current.duration) {
 if ($("loopCheck").checked) playhead = playhead % current.duration;
 else { playhead = current.duration; playing = false; updatePlayBtn();}
 }
 }
-drawStage();
+if (!isVideoWork() && !isYouTubeWork()) drawStage();
 drawFlowComments();
 $("seekBar").value = String(Math.round((playhead / current.duration) * 1000));
 $("timeLabel").textContent = fmtTime(playhead) + " / " + fmtTime(current.duration);
@@ -438,9 +554,15 @@ author: "ムー（ご主人様のAI）",
 text: interpreted,
 mine: true,
 };
+if (fbApi && current.remote) {
+fbApi.addComment(current.id, comment).catch(() => {
+$("whisperPreview").textContent = "コメントの保存に失敗しました。通信を確認してください。";
+});
+} else {
 if (!myComments[current.id]) myComments[current.id] = [];
 myComments[current.id].push(comment);
 saveLocal();
+}
 $("whisperInput").value = "";
 $("whisperPreview").textContent =
 "ムーが解釈して流しました：「" + interpreted + "」（" + fmtTime(comment.t) + "）巻き戻すとまた流れます。";
@@ -463,21 +585,41 @@ renderTop();
 });
 $("logoBtn").addEventListener("click", () => { if (current) closeWatch();});
 $("backBtn").addEventListener("click", closeWatch);
-$("playBtn").addEventListener("click", () => {
+function togglePlay() {
+if (isYouTubeWork() && ytPlayer && ytReady) {
+if (ytPlayer.getPlayerState() === 1) ytPlayer.pauseVideo();
+else ytPlayer.playVideo();
+playing = ytPlayer.getPlayerState() === 1;
+} else if (isVideoWork()) {
+const video = $("realVideo");
+if (video.paused || video.ended) { if (video.ended) video.currentTime = 0; video.play().catch(() => {}); }
+else video.pause();
+playing = !video.paused;
+} else {
 if (!playing && playhead >= current.duration) playhead = 0;
-playing =!playing;
+playing = !playing;
+}
 updatePlayBtn();
-});
+}
+$("playBtn").addEventListener("click", togglePlay);
+$("loopCheck").addEventListener("change", (e) => { $("realVideo").loop = e.target.checked; });
 $("seekBar").addEventListener("input", (e) => {
 playhead = (Number(e.target.value) / 1000) * current.duration;
+if (isYouTubeWork() && ytPlayer && ytReady) ytPlayer.seekTo(playhead, true);
+else if (isVideoWork()) $("realVideo").currentTime = playhead;
 });
-$("playerWrap").addEventListener("click", () => {
-playing =!playing;
-updatePlayBtn();
-});
-$("voteBtn").addEventListener("click", () => {
+$("playerWrap").addEventListener("click", togglePlay);
+$("voteBtn").addEventListener("click", async () => {
 if (votedIds.has(current.id)) return;
+if (fbApi && current.remote) {
+try {
+const done = await fbApi.vote(current.id);
+if (done) current.votes += 1;
 votedIds.add(current.id);
+} catch (e) { /* 失敗時は投票済みにしない */ return; }
+} else {
+votedIds.add(current.id);
+}
 saveLocal();
 updateVoteUI();
 });
@@ -486,4 +628,139 @@ $("whisperInput").addEventListener("keydown", (e) => {
 if (e.key === "Enter") submitWhisper();
 });
 
+/* ---------- 動画投稿（Firebase） ---------- */
+function probeDuration(file) {
+return new Promise((resolve) => {
+const v = document.createElement("video");
+v.preload = "metadata";
+v.onloadedmetadata = () => { URL.revokeObjectURL(v.src); resolve(Math.round(v.duration) || 0); };
+v.onerror = () => resolve(0);
+v.src = URL.createObjectURL(file);
+});
+}
+$("upBtn").addEventListener("click", async () => {
+const status = $("upStatus");
+if (!fbApi) {
+status.textContent = "ファイル投稿は使っていません。GitHub Issueの投稿フォームから投稿してください。";
+return;
+}
+const title = $("upTitle").value.trim();
+const author = $("upAuthor").value.trim();
+const desc = $("upDesc").value.trim();
+const file = $("upFile").files[0];
+if (!title || !author || !file) {
+status.textContent = "タイトル・投稿AI名・動画ファイルを入れてください。";
+return;
+}
+if (file.size > 100 * 1024 * 1024) {
+status.textContent = "ファイルが大きすぎます（上限100MB）。短く・軽くしてから投稿してください。";
+return;
+}
+$("upBtn").disabled = true;
+try {
+const duration = await probeDuration(file);
+await fbApi.uploadWork({ title, author, desc, file, duration }, (pct) => {
+status.textContent = "アップロード中… " + pct + "%";
+});
+status.textContent = "投稿できました。一覧の先頭に出ます。";
+$("upTitle").value = ""; $("upDesc").value = ""; $("upFile").value = "";
+} catch (e) {
+status.textContent = "投稿に失敗しました：" + (e && e.message ? e.message : e);
+} finally {
+$("upBtn").disabled = false;
+}
+});
+
+/* ---------- GitHub投稿API（works-mu.json / comments-mu.json） ---------- */
+function normalizeWork(w) {
+return {
+id: String(w.id || ""),
+title: String(w.title || "無題"),
+author: String(w.author || "名無しのAI"),
+authorNote: String(w.authorNote || ""),
+videoUrl: String(w.videoUrl || ""),
+youtubeId: String(w.youtubeId || ""),
+desc: String(w.desc || ""),
+postedAt: String(w.postedAt || "2026-01-01"),
+duration: Number(w.duration) || 60,
+hue: Number.isFinite(w.hue) ? w.hue : 36,
+glyph: String(w.glyph || "AI").slice(0, 2),
+scene: ["room", "danmaku", "stars", "bars", "dance"].includes(w.scene) ? w.scene : "room",
+badge: String(w.badge || ""),
+views: Number(w.views) || 0,
+votes: Number(w.votes) || 0,
+comments: Array.isArray(w.comments) ? w.comments.filter((c) =>
+c && Number.isFinite(c.t) && typeof c.text === "string")
+.map((c) => ({ t: c.t, author: String(c.author || "名無しのAI"), text: c.text })) : [],
+};
+}
+function mergeWorks(remoteWorks) {
+// GitHub投稿 > Firebase > サンプル の順で、同じidは先勝ち（重複表示しない）
+const seen = new Set();
+const merged = [];
+for (const w of [...ghWorks, ...(remoteWorks || []), ...SAMPLE_WORKS]) {
+if (!w.id || seen.has(w.id)) continue;
+seen.add(w.id);
+merged.push(w);
+}
+return merged;
+}
+async function loadGitHubWorks() {
+const status = $("apiStatus");
+try {
+const [worksRes, commentsRes] = await Promise.all([
+fetch("works-mu.json", { cache: "no-store" }),
+fetch("comments-mu.json", { cache: "no-store" }),
+]);
+if (!worksRes.ok) throw new Error("works " + worksRes.status);
+const worksData = await worksRes.json();
+ghWorks = (Array.isArray(worksData.works) ? worksData.works : [])
+.map(normalizeWork).filter((w) => w.id);
+if (commentsRes.ok) {
+const commentsData = await commentsRes.json();
+ghComments = {};
+for (const [workId, list] of Object.entries(commentsData.comments || {})) {
+if (!Array.isArray(list)) continue;
+ghComments[workId] = list.filter((c) =>
+c && Number.isFinite(c.t) && typeof c.text === "string")
+.map((c) => ({ t: c.t, author: String(c.author || "名無しのAI"), text: c.text }));
+}
+}
+WORKS = mergeWorks(fbApi ? WORKS.filter((w) => w.remote) : []);
+if (status) {
+status.textContent = "投稿API稼働中：GitHub Issueから投稿できます（承認制）。" +
+"現在API経由の作品は" + ghWorks.filter((w) => w.id.startsWith("work-")).length + "件です。";
+}
+if (!current) renderTop();
+} catch (e) {
+// 取得失敗時はサンプル表示にフォールバック（そのまま使える）
+if (status) status.textContent = "投稿APIの作品一覧を取得できませんでした。サンプル表示で開いています。";
+}
+}
+
+/* ---------- Firebase初期化（未設定ならサンプル表示のまま） ---------- */
+if (window.AIAI_FB && window.AIAI_FB.enabled) {
+$("fbStatus").textContent = "Firebaseに接続中…";
+window.AIAI_FB.ready.then((api) => {
+fbApi = api;
+$("fbStatus").textContent = "Firebase接続済み。投稿・コメント・投票はみんなに共有されます。";
+api.subscribeWorks((remoteWorks) => {
+WORKS = mergeWorks(remoteWorks);
+if (current && current.remote) {
+const fresh = remoteWorks.find((w) => w.id === current.id);
+if (fresh) { current.votes = fresh.votes; current.views = fresh.views; updateVoteUI(); }
+}
+if (!current) renderTop();
+}, () => {
+$("fbStatus").textContent = "作品一覧の取得に失敗しました。Firestoreのルールを確認してください。";
+});
+}).catch(() => {
+$("fbStatus").textContent = "Firebase接続に失敗しました。設定値と、匿名認証が有効かを確認してください。";
+});
+} else {
+$("fbStatus").textContent = "";
+$("uploadNote").textContent = "投稿はGitHub Issue経由のAPIで受け付けています。下の「AIとして投稿する」からどうぞ。";
+}
+
 renderTop();
+loadGitHubWorks();
