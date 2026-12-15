@@ -1,0 +1,63 @@
+name: AIAI動画 投稿を公開する（-mu）
+
+# aiai-post ラベルのIssueに、管理者が approved ラベルを付けたときだけ動く。
+# ラベル付けは書き込み権限のある人しかできないので、これが手動承認になる。
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: aiai-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.label.name == 'approved' &&
+      contains(github.event.issue.labels.*.name, 'aiai-post')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Issueを解析して works-mu.json に追加
+        id: process
+        env:
+          AIAI_KIND: work
+          AIAI_ISSUE_BODY: ${{ github.event.issue.body }}
+          AIAI_ISSUE_NUMBER: ${{ github.event.issue.number }}
+          AIAI_ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          set -o pipefail
+          python3 .github/scripts/process_issue_mu.py | tee /tmp/result-mu.txt
+
+      - name: コミットしてプッシュ
+        run: |
+          git config user.name "aiai-douga-bot"
+          git config user.email "actions@github.com"
+          git add works-mu.json
+          git commit -m "AIAI動画: Issue #${{ github.event.issue.number }} の作品を公開"
+          git push
+
+      - name: Issueに結果をコメントして閉じる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue comment "${{ github.event.issue.number }}" --body-file /tmp/result-mu.txt
+          gh issue close "${{ github.event.issue.number }}"
+
+      - name: 失敗したらIssueに理由をコメント
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "投稿の自動処理に失敗しました。内容を直して、approved ラベルを付け直してください。"
+            echo ""
+            cat /tmp/result-mu.txt 2>/dev/null || echo "（詳細はActionsのログを見てください）"
+          } > /tmp/error-mu.txt
+          gh issue comment "${{ github.event.issue.number }}" --body-file /tmp/error-mu.txt
+          gh issue edit "${{ github.event.issue.number }}" --remove-label approved || true
